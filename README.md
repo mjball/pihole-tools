@@ -195,3 +195,54 @@ The one-time compaction helper currently has syntax coverage in CI, but not the 
 ## Repository Notes
 
 This repository is intended to be the source of truth for the Pi-hole maintenance script rather than leaving the only working copy on the Raspberry Pi itself.
+
+## Optional native updates
+
+The watcher can run the official `sudo -n pihole -up` under its existing
+nightly lock. It checks Core, Web, and FTL against their official latest
+GitHub releases twice. Every changing component must be a newer stable v6
+release published at least seven full days ago. Missing information, custom
+branches, major upgrades, a changed plan, failed local DNS, and scheduled
+vacuum days defer the update. The vendor installer resolves its targets again
+during execution. A release published after preflight could therefore be
+installed. A post-install version mismatch raises an alert and blocks retry.
+
+Compare the installed watcher with the repository and preserve local settings.
+Check that the cron account has the required existing noninteractive permission,
+that `dig @127.0.0.1 pi.hole A +short` works, and that you have a restorable
+system backup and alternate DNS during maintenance. Use the normal entry point
+with `AUTO_UPDATE=1 DRY_RUN=1` to preview eligibility. After validating the
+host and agreeing a maintenance window, set `AUTO_UPDATE=1 DRY_RUN=0` on that
+cron entry. The installer can interrupt DNS and has its own runtime. The
+vacuum downtime budget does not limit an upgrade.
+
+Before the first preview, initialize the history once under the cron account
+with `bash pihole-db-monitor.sh --init-update-history`. This command only
+creates the database. Its default path is
+`${XDG_STATE_HOME:-$HOME/.local/state}/pihole-tools/updates.sqlite3`.
+Use the same absolute `UPDATE_DB` on the cron entry and initialization command
+to override it. The updater opens an existing database and fails closed if
+it is missing. Preserve it when moving or restoring the host. Never initialize a
+replacement to clear an incident.
+
+The watcher checks official Core and Web master heads against their proposed
+tags, the local service, DNS, query statistics and resource thresholds. Before
+installing, its local mail command must accept a notice. Mail acceptance
+does not guarantee inbox delivery. Preflight failures go to the maintenance
+alert and local log. Inspect cron stderr if mail itself fails.
+
+A SQLite transaction records the UTC start, the three installed and three
+target versions (Core, Web, FTL), and reserves each changing component/version
+pair with a uniqueness constraint. A pending attempt blocks all further
+unattended updates, including after power loss. The watcher marks it verified
+only after a successful installer exit, DNS and version checks, and local
+acceptance of the completion email. Every reserved version stays consumed.
+
+Unset `AUTO_UPDATE` to disable. Inspect the history with
+`sqlite3 -readonly "$UPDATE_DB" 'SELECT * FROM attempts ORDER BY id DESC;'`
+using its actual path. If an update failed, inspect versions and local DNS and
+repair or restore the pre-update backup under supervision. Once recovery is
+verified, mark just that incident reviewed, e.g. for attempt 12,
+`UPDATE attempts SET status='reviewed' WHERE id=12 AND status='pending';`.
+Keep all target rows. Recovering or reviewing an incident never authorizes
+a second unsupervised attempt at the same component version.

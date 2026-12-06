@@ -25,6 +25,59 @@ NO_EMAIL="${NO_EMAIL:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 MAIL_BIN="${MAIL_BIN:-mail}"
 
+UPDATE_DB="${UPDATE_DB:-${XDG_STATE_HOME:-$HOME/.local/state}/pihole-tools/updates.sqlite3}"
+update_history() {
+  python3 - "$UPDATE_DB" "$@" <<'HISTORY'
+import datetime
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1]).absolute()
+action = sys.argv[2]
+os.umask(0o077)
+if action == "init":
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Never overwrite or recreate an existing history.
+    with path.open("xb"):
+        pass
+mode = "ro" if action in ("check", "preview") else "rw"
+with sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True) as db:
+    if action == "init":
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE attempts (id INTEGER PRIMARY KEY, started_utc TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','verified','reviewed')))")
+        db.execute("CREATE TABLE targets (component TEXT NOT NULL, version TEXT NOT NULL, attempt_id INTEGER NOT NULL REFERENCES attempts(id), PRIMARY KEY(component,version))")
+    elif action == "finish":
+        changed = db.execute("UPDATE attempts SET status='verified' WHERE id=? AND status='pending'", (int(sys.argv[3]),))
+        if changed.rowcount != 1:
+            raise SystemExit("Missing pending attempt")
+    else:
+        if action == "reserve":
+            db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT id FROM attempts WHERE status='pending' LIMIT 1").fetchone():
+            raise SystemExit("Previous attempt requires review")
+        if action in ("preview", "reserve"):
+            versions = sys.argv[3].split()
+            if len(versions) != 6:
+                raise SystemExit("Incomplete plan")
+            targets = [(name, new) for name, old, new in zip(("core","web","ftl"), versions[:3], versions[3:]) if old != new]
+            if not targets or any(db.execute("SELECT 1 FROM targets WHERE component=? AND version=?", t).fetchone() for t in targets):
+                raise SystemExit("Empty plan or target version already attempted")
+            if action == "reserve":
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                attempt = db.execute("INSERT INTO attempts(started_utc,plan,status) VALUES(?,?,'pending')", (now, sys.argv[3])).lastrowid
+                db.executemany("INSERT INTO targets VALUES(?,?,?)", [(n,v,attempt) for n,v in targets])
+                db.commit()
+                print(attempt)
+HISTORY
+}
+
+if [[ "${1:-}" == --init-update-history ]]; then
+  update_history init
+  exit $?
+fi
+
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "Another pihole-db-monitor run is already in progress" >&2
@@ -96,6 +149,9 @@ stats_disk_available_mib="unknown"
 stats_mem_available_mib="unknown"
 stats_wal_bytes=0
 stats_wal_human="0B"
+update_plan=""
+update_action=""
+update_failed=0
 update_banner=""
 update_summary="No overdue Pi-hole updates detected."
 update_state="ok"
@@ -141,6 +197,8 @@ cleanup() {
 
   if ! send_email; then
     exit_rc=1
+  elif [[ "$update_action" == "Verified native update:"* && "$mail_status" == sent ]]; then
+    update_history finish "$attempt_id" || exit_rc=1
   fi
 
   save_state || exit_rc=1
@@ -306,6 +364,7 @@ import datetime
 import json
 import os
 import urllib.request
+import re
 
 now = datetime.datetime.now(datetime.timezone.utc)
 local = json.loads(os.environ["LOCAL_VERSION_JSON"])["version"]
@@ -320,6 +379,10 @@ headers = {
 }
 lines = []
 errors = []
+targets = []
+installed = []
+eligible = True
+stable = re.compile(r"v6(?:\.[0-9]+){1,2}")
 for label, repo, key in components:
     local_v = local[key]["local"].get("version") or "unknown"
     try:
@@ -335,12 +398,31 @@ for label, repo, key in components:
             raise RuntimeError("missing published_at")
         published = datetime.datetime.fromisoformat(published_raw.replace("Z", "+00:00"))
         age_days = (now - published).days
+        installed.append(local_v)
+        targets.append(remote_v)
+        local_info = local[key]["local"]
+        if not (stable.fullmatch(local_v) and stable.fullmatch(remote_v)
+                and local_info.get("branch") == "master"
+                and rel.get("tag_name") == remote_v and rel.get("published_at")
+                and rel.get("prerelease") is False and rel.get("draft") is False):
+            eligible = False
+        elif local_v != remote_v:
+            if age_days < 7:
+                eligible = False
+            if (tuple(map(int, remote_v[1:].split(".")))
+                    <= tuple(map(int, local_v[1:].split(".")))):
+                eligible = False
         if local_v != remote_v and age_days >= 7:
             lines.append(
                 f"- {label}: local {local_v}, latest {remote_v}, released {published.date().isoformat()} ({age_days} day(s) ago)"
             )
     except Exception as exc:
         errors.append(f"- {label}: update check failed ({exc})")
+
+if errors:
+    eligible = False
+if eligible and lines and not errors and len(targets) == 3:
+    print("UPDATE_PLAN", *installed, *targets)
 
 if lines:
     print("STATE_START")
@@ -353,7 +435,7 @@ if lines:
         print(line)
     print("BANNER_END")
     print("SUMMARY_START")
-    for line in lines:
+    for line in lines + errors:
         print(line)
     print("SUMMARY_END")
 elif errors:
@@ -361,7 +443,7 @@ elif errors:
     print("incomplete")
     print("STATE_END")
     print("SUMMARY_START")
-    print("Update check incomplete:")
+    print("Update check incomplete or outside the stable v6 update policy.")
     for line in errors:
         print(line)
     print("SUMMARY_END")
@@ -375,6 +457,7 @@ else:
 PY
 )
 
+  update_plan=$(sed -n 's/^UPDATE_PLAN //p' <<< "$python_output")
   update_banner=$(printf '%s
 ' "$python_output" | sed -n '/^BANNER_START$/,/^BANNER_END$/p' | sed '1d;$d')
   update_summary=$(printf '%s
@@ -390,9 +473,73 @@ PY
     if [ -n "$update_banner" ]; then
       update_state="overdue"
     else
-      update_state="ok"
+      update_state="incomplete"
+      update_summary="Update check incomplete: missing version data."
     fi
   fi
+}
+
+dns_healthy() {
+  systemctl is-active --quiet "$FTL_SERVICE" &&
+    dig @127.0.0.1 pi.hole A +short +time=2 +tries=1 | grep -Eq '^[0-9]+([.][0-9]+){3}$'
+}
+
+apply_native_update() {
+  local first_plan="$update_plan" actual
+  [[ "${AUTO_UPDATE:-0}" == 1 ]] || return 0
+  update_action="Automatic updates paused: history unavailable or previous attempt requires review ($UPDATE_DB)."
+  update_history check || return 1
+  update_action=""
+  [[ "$update_state" != ok ]] || return 0
+  update_action="Skipped: incomplete or ineligible release set. $update_summary"
+  [[ "$update_state" == overdue && -n "$first_plan" ]] || return 1
+  if should_run_vacuum_today; then
+    update_action="Deferred on a scheduled vacuum day."
+    return 0
+  fi
+  update_action="Skipped: local service, DNS, database or resource preflight failed."
+  dns_healthy && [[ "$stats_query_rows" =~ ^[0-9]+$ &&
+    "$stats_disk_free_pct" =~ ^[0-9]+$ && "$stats_mem_available_mib" =~ ^[0-9]+$ ]] &&
+    (( stats_disk_free_pct >= MIN_DISK_FREE_PCT && stats_mem_available_mib >= MIN_MEM_AVAILABLE_MIB )) || return 1
+  update_action="Skipped: release plan changed or could not be revalidated."
+  update_plan=""
+  check_overdue_updates || return 1
+  [[ "$first_plan" == "$update_plan" && "$update_state" == overdue ]] || return 1
+  local core web ftl next_core next_web next_ftl
+  read -r core web ftl next_core next_web next_ftl <<< "$update_plan"
+  update_action="Skipped: history unavailable or a target version already attempted."
+  update_history preview "$update_plan" || return 1
+  local repo tag refs head tagged
+  for repo in pi-hole web; do
+    tag="$next_core"
+    [[ "$repo" != web ]] || tag="$next_web"
+    update_action="Skipped: could not verify the official $repo master branch at $tag."
+    refs=$(timeout 15s git ls-remote --exit-code "https://github.com/pi-hole/$repo.git" refs/heads/master "refs/tags/$tag" "refs/tags/$tag^{}") || return 1
+    head=$(awk '$2=="refs/heads/master" {print $1}' <<< "$refs")
+    tagged=$(awk -v ref="refs/tags/$tag" '$2==ref {tag=$1} $2==ref"^{}" {peeled=$1} END {print peeled ? peeled : tag}' <<< "$refs")
+    [[ "$head" =~ ^[[:xdigit:]]{40}$ && "$head" == "$tagged" ]] || return 1
+  done
+  if [[ "$DRY_RUN" == 1 ]]; then
+    update_action="Dry run: eligible Core $next_core, Web $next_web, FTL $next_ftl."
+    return 0
+  fi
+  [[ "$DRY_RUN" == 0 ]] || return 1
+  update_action="Skipped: pre-update email disabled or rejected by the local mail command."
+  [[ "$NO_EMAIL" == 0 ]] && "$MAIL_BIN" -s "Pi-hole native update planned" "$EMAIL" <<< "Planned Core $core to $next_core, Web $web to $next_web, FTL $ftl to $next_ftl." || return 1
+  update_action="Could not record the intended native update."
+  attempt_id=$(update_history reserve "$update_plan") || return 1
+  update_action="Native update or verification failed. Review attempt $attempt_id in $UPDATE_DB before resuming."
+  sudo -n pihole -up || return 1
+  update_action="Installer exited successfully but FTL or DNS verification failed. Review attempt $attempt_id."
+  dns_healthy || return 1
+  update_action="Installed versions could not be verified. Review attempt $attempt_id."
+  actual=$(curl --max-time 10 -fsS http://127.0.0.1/api/info/version |
+    python3 -c 'import json,sys; v=json.load(sys.stdin)["version"]; print(*(v[k]["local"]["version"] for k in ("core","web","ftl")))') || return 1
+  if [[ "$actual" != "$next_core $next_web $next_ftl" ]]; then
+    update_action="Version mismatch in attempt $attempt_id. Expected $next_core $next_web $next_ftl; observed $actual."
+    return 1
+  fi
+  update_action="Verified native update: Core $next_core, Web $next_web, FTL $next_ftl. Local DNS answered."
 }
 
 collect_runtime_health() {
@@ -443,6 +590,13 @@ decide_email_policy() {
     report_reason_lines="  - Weekly summary day."
   fi
 
+  if [[ "$update_action" == "Verified native update:"* ]]; then
+    should_email=1
+    report_reason_lines="  - Native update completed and verified."
+  fi
+  if [[ "$update_failed" == 1 ]]; then
+    critical_lines="${critical_lines}  - $update_action\n"
+  fi
   if [ "$restart_status" = "failed" ]; then
     critical_lines="${critical_lines}  - Pi-hole FTL did not report active within the ${MAX_DOWNTIME_MINUTES}-minute downtime budget.\n"
   fi
@@ -685,8 +839,9 @@ $stats_per_day
 Approximate DB object sizes:
 $stats_size_breakdown
 
-Update status:
+Update status at check time:
 $update_summary
+$update_action
 
 Recent history (last 7 entries):
 $history
@@ -722,6 +877,15 @@ vacuum_day_summary="$(join_vacuum_days)"
 collect_db_stats || echo "DB stats collection failed" >>"$VACUUM_OUTPUT_FILE"
 collect_runtime_health || echo "Runtime health collection failed" >>"$VACUUM_OUTPUT_FILE"
 check_overdue_updates || echo "Update check failed" >>"$VACUUM_OUTPUT_FILE"
+
+if ! apply_native_update >>"$VACUUM_OUTPUT_FILE" 2>&1; then
+  update_failed=1
+  printf '%s %s\n' "$date_now" "$update_action" >> "$LOG_FILE"
+  exit 1
+fi
+if [[ -n "$update_action" ]]; then
+  printf '%s %s\n' "$date_now" "$update_action" >> "$LOG_FILE"
+fi
 
 total_budget_seconds=$((MAX_DOWNTIME_MINUTES * 60))
 if [ "$total_budget_seconds" -lt 60 ]; then
