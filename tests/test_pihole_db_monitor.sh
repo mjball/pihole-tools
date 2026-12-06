@@ -270,6 +270,26 @@ fi
 exec "$@"
 EOF
 
+  write_mock git <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2 $3" == "ls-remote --exit-code https://github.com/pi-hole/pi-hole.git" ||
+   "$1 $2 $3" == "ls-remote --exit-code https://github.com/pi-hole/web.git" ]] || exit 1
+printf '%040d\t%s\n' 1 "$4" 1 "$5"
+EOF
+
+  write_mock pihole <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "-up" ]] || exit 1
+echo update >> "${STATE_FILE}.calls"
+exit "${MOCK_UPDATER_RC:-0}"
+EOF
+
+  write_mock dig <<'EOF'
+#!/usr/bin/env bash
+echo 127.0.0.1
+EOF
+
   write_mock curl <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -280,8 +300,15 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${1:-}" == "-" && "${2:-}" == */updates.sqlite3 ]]; then exec "$REAL_PYTHON3" "$@"; fi
+if [[ "${1:-}" == "-c" ]]; then
+  cat >/dev/null
+  echo "${MOCK_ACTUAL:-v6.2 v6.1 v6.2}"
+  exit 0
+fi
 case "${MOCK_UPDATE_MODE:-ok}" in
-  overdue)
+  overdue|native)
+    if [[ "$MOCK_UPDATE_MODE" == native ]]; then echo "UPDATE_PLAN v6.1 v6.1 v6.1 v6.2 v6.1 v6.2"; fi
     cat <<'OUT'
 STATE_START
 overdue
@@ -349,6 +376,7 @@ while [ $# -gt 0 ]; do
 done
 
 body="$(cat)"
+if [[ "$subject" == "Pi-hole native update planned" && "${REJECT_NOTICE:-0}" == 1 ]]; then exit 1; fi
 printf '%s' "$subject" >"$MOCK_MAIL_SUBJECT_FILE"
 printf '%s' "$body" >"$MOCK_MAIL_BODY_FILE"
 count=0
@@ -386,6 +414,8 @@ PY
 
 reset_case() {
   CASE_DIR="$(mktemp -d "$TMP_ROOT/case.XXXXXX")"
+  export UPDATE_DB="$CASE_DIR/updates.sqlite3"
+  bash "$SCRIPT" --init-update-history || return 1
   mkdir -p "$CASE_DIR/home/.cache"
   printf 'active' >"$CASE_DIR/systemctl.state"
   : >"$CASE_DIR/pihole-db-size.log"
@@ -668,6 +698,100 @@ test_wal_streak_requires_two_nights() {
   assert_file_contains "$CASE_DIR/state" "wal_large_streak='2'" "second large WAL night should persist the updated streak" || return 1
 }
 
+test_native_policy() {
+  reset_case
+  export MOCK_UPDATE_MODE=native DRY_RUN=1 AUTO_UPDATE=1
+  export MOCK_NOW_EPOCH
+  MOCK_NOW_EPOCH="$(epoch_utc "2026-06-24 02:00:00")"
+  run_monitor native-preview || return 1
+  assert_file_contains "$CASE_DIR/pihole-db-size.log" "Dry run: eligible Core v6.2, Web v6.1, FTL v6.2" "preview reports exact tag" || return 1
+  MOCK_NOW_EPOCH="$(epoch_utc "2026-07-01 02:00:00")"
+  run_monitor native-vacuum || return 1
+  assert_file_contains "$CASE_DIR/pihole-db-size.log" "Deferred on a scheduled vacuum day" "vacuum takes priority" || return 1
+  unset AUTO_UPDATE
+}
+
+history_sql() {
+  "$REAL_PYTHON3" - "$UPDATE_DB" "$1" <<'PYSQL'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    for row in db.execute(sys.argv[2]):
+        print(*row)
+PYSQL
+}
+
+test_native_attempts() {
+  reset_case
+  export MOCK_UPDATE_MODE=native DRY_RUN=0 AUTO_UPDATE=1
+  export MOCK_NOW_EPOCH
+  MOCK_NOW_EPOCH="$(epoch_utc "2026-06-24 02:00:00")"
+  export REJECT_NOTICE=1
+  if run_monitor rejected-mail; then return 1; fi
+  unset REJECT_NOTICE
+  [[ ! -e "$CASE_DIR/state.calls" ]] || return 1
+  assert_contains "$(mail_body)" "pre-update email disabled or rejected" "mail rejection blocks upgrade" || return 1
+  export MOCK_UPDATER_RC=1
+  if run_monitor failed-install; then return 1; fi
+  unset MOCK_UPDATER_RC
+  assert_eq "Pi-hole DB ALERT" "$(mail_subject)" "installer failure sends alert" || return 1
+  assert_eq "2" "$(history_sql 'SELECT count(*) FROM targets')" "both versions reserved" || return 1
+  if run_monitor held; then return 1; fi
+  history_sql "UPDATE attempts SET status='reviewed' WHERE status='pending'"
+  if run_monitor repeated-version; then return 1; fi
+  assert_eq "1" "$(wc -l < "$CASE_DIR/state.calls" | tr -d ' ')" "same target only attempted once" || return 1
+  unset AUTO_UPDATE
+}
+
+test_native_verification() {
+  reset_case
+  export MOCK_UPDATE_MODE=native DRY_RUN=0 AUTO_UPDATE=1
+  export MOCK_NOW_EPOCH
+  MOCK_NOW_EPOCH="$(epoch_utc "2026-06-24 02:00:00")"
+  export MOCK_ACTUAL="v6.3 v6.1 v6.2"
+  if run_monitor unexpected-version; then return 1; fi
+  assert_eq "pending" "$(history_sql 'SELECT status FROM attempts')" "mismatch holds future attempts" || return 1
+  assert_eq "Pi-hole DB ALERT" "$(mail_subject)" "unexpected installed version alerts" || return 1
+  unset MOCK_ACTUAL
+  reset_case
+  run_monitor verified || return 1
+  assert_eq "verified" "$(history_sql 'SELECT status FROM attempts')" "success recorded" || return 1
+  assert_contains "$(mail_body)" "Verified native update" "successful verification reported" || return 1
+  unset AUTO_UPDATE
+}
+
+test_release_policy() {
+  "$REAL_PYTHON3" - "$SCRIPT" <<'POLICY'
+import contextlib
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+program = Path(sys.argv[1]).read_text().split("python3 - <<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+for scenario, allowed in [('stable', True), ('young', False), ('missing', False),
+                          ('major', False), ('downgrade', False), ('custom', False),
+                          ('prerelease', False)]:
+    local = {k: {"local": {"version": "v6.1", "branch": "master"}} for k in ("core","web","ftl")}
+    if scenario == "custom":
+        local["ftl"]["local"]["branch"] = "development"
+    def response(req, timeout):
+        ftl = "/FTL/" in req.full_url
+        if ftl and scenario == "missing":
+            raise OSError("fixture unavailable")
+        age = 6 if ftl and scenario == "young" else 8
+        tag = {"major": "v7.0", "downgrade": "v6.0"}.get(scenario, "v6.2") if ftl else "v6.2"
+        return io.StringIO(json.dumps({"tag_name": tag, "prerelease": ftl and scenario == "prerelease",
+            "draft": False, "published_at": (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=age)).isoformat()}))
+    output = io.StringIO()
+    with patch.dict(os.environ, LOCAL_VERSION_JSON=json.dumps({"version":local})), patch("urllib.request.urlopen", response), contextlib.redirect_stdout(output):
+        exec(program, {})
+    assert ("UPDATE_PLAN " in output.getvalue()) == allowed, scenario
+POLICY
+}
+
 run_test() {
   local name="$1"
   shift
@@ -688,6 +812,11 @@ run_test "overdue update warning only emails once" test_overdue_update_warning_o
 run_test "vacuum timeout sends alert" test_vacuum_timeout_sends_alert
 run_test "successful vacuum day stays quiet when healthy" test_successful_vacuum_day_does_not_email_when_healthy
 run_test "wal streak requires two nights" test_wal_streak_requires_two_nights
+run_test "Native preview and scheduled vacuum" test_native_policy
+
+run_test "real release policy with isolated upstream responses" test_release_policy
+run_test "mail failure, installer failure and repeat protection" test_native_attempts
+run_test "post-install mismatch and verified success" test_native_verification
 
 printf '\nPassed: %s\nFailed: %s\n' "$PASS_COUNT" "$FAIL_COUNT"
 
